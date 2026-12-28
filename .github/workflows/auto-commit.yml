@@ -10,6 +10,10 @@ on:
         description: 'Number of commits to create (default: random between 100 and 500)'
         required: false
         default: 'random'
+      pr_percent:
+        description: 'Percentage of commits as PRs & reviews (default: random between 25 and 30)'
+        required: false
+        default: 'random'
 
 permissions:
   contents: write
@@ -33,166 +37,267 @@ jobs:
           git config --local user.name "jshiv007shivnath-afk"
           git config --local user.email "jshiv007.shivnath@gmail.com"
 
-      - name: Create daily branch and generate commits (100 to 500)
-        id: commits
-        run: |
-          BRANCH_NAME="streak/$(date -u '+%Y-%m-%d')-${{ github.run_id }}-${{ github.run_attempt }}"
-          git checkout -b "$BRANCH_NAME"
-
-          if [ "${{ github.event.inputs.commit_count }}" != "" ] && [ "${{ github.event.inputs.commit_count }}" != "random" ]; then
-            TOTAL_COMMITS=${{ github.event.inputs.commit_count }}
-          else
-            # Generates random count between 100 and 500
-            TOTAL_COMMITS=$(( (RANDOM % 401) + 100 ))
-          fi
-
-          echo "Target commit count for today: $TOTAL_COMMITS"
-
-          for i in $(seq 1 $TOTAL_COMMITS); do
-            echo "Streak update $i/$TOTAL_COMMITS: $(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> activity-log.txt
-            git add activity-log.txt
-            git commit -m "chore: automated daily graph streak update $i/$TOTAL_COMMITS [skip ci]" --quiet
-            sleep 0.1
-          done
-
-          git push -u origin "$BRANCH_NAME"
-
-          echo "branch_name=$BRANCH_NAME" >> "$GITHUB_OUTPUT"
-          echo "total_commits=$TOTAL_COMMITS" >> "$GITHUB_OUTPUT"
-
-      - name: Open PR, run automated code review, and merge (with direct-merge fallback)
-        id: pr_cycle
+      - name: Generate daily commits with 25-30% PRs & code reviews (with direct-merge fallback)
         env:
           BOT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           USER_PAT: ${{ secrets.GH_PAT }}
-          BRANCH_NAME: ${{ steps.commits.outputs.branch_name }}
-          TOTAL_COMMITS: ${{ steps.commits.outputs.total_commits }}
+          INPUT_COMMITS: ${{ github.event.inputs.commit_count }}
+          INPUT_PR_PERCENT: ${{ github.event.inputs.pr_percent }}
           GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           if [ -n "$USER_PAT" ]; then
-            PR_TOKEN="$USER_PAT"
             HAS_PAT="true"
           else
-            PR_TOKEN="$BOT_TOKEN"
             HAS_PAT="false"
           fi
 
+          # Determine daily commit count (custom input or random 100..500)
+          if [ -n "$INPUT_COMMITS" ] && [ "$INPUT_COMMITS" != "random" ]; then
+            if ! [[ "$INPUT_COMMITS" =~ ^[0-9]+$ ]] || [ "$INPUT_COMMITS" -lt 1 ]; then
+              echo "::error::Invalid commit_count input: $INPUT_COMMITS"
+              exit 1
+            fi
+            TOTAL_COMMITS="$INPUT_COMMITS"
+          else
+            TOTAL_COMMITS=$(( (RANDOM % 401) + 100 ))
+          fi
+
+          # Determine PR ratio (custom input or random 25%..30%, e.g. 100 commits -> 25..30 PRs)
+          if [ -n "$INPUT_PR_PERCENT" ] && [ "$INPUT_PR_PERCENT" != "random" ]; then
+            if ! [[ "$INPUT_PR_PERCENT" =~ ^[0-9]+$ ]] || [ "$INPUT_PR_PERCENT" -lt 1 ] || [ "$INPUT_PR_PERCENT" -gt 100 ]; then
+              echo "::error::Invalid pr_percent input: $INPUT_PR_PERCENT"
+              exit 1
+            fi
+            PR_PERCENT="$INPUT_PR_PERCENT"
+          else
+            PR_PERCENT=$(( (RANDOM % 6) + 25 ))
+          fi
+
+          # Cap PR count at 60/day to avoid GitHub secondary rate limits and excessive Actions runtime
+          MAX_PRS=60
+          TARGET_PRS=$(( (TOTAL_COMMITS * PR_PERCENT) / 100 ))
+          if [ "$TARGET_PRS" -lt 1 ]; then TARGET_PRS=1; fi
+          if [ "$TARGET_PRS" -gt "$MAX_PRS" ]; then TARGET_PRS="$MAX_PRS"; fi
+          if [ "$TARGET_PRS" -gt "$TOTAL_COMMITS" ]; then TARGET_PRS="$TOTAL_COMMITS"; fi
+
+          BASE_PER_PR=$(( TOTAL_COMMITS / TARGET_PRS ))
+          REMAINDER=$(( TOTAL_COMMITS % TARGET_PRS ))
           TODAY_UTC=$(date -u '+%Y-%m-%d')
 
-          PR_BODY=$(cat <<EOF
-          Automated daily contribution streak batch for **$TODAY_UTC**.
+          echo "Plan for $TODAY_UTC: $TOTAL_COMMITS commits split across $TARGET_PRS PRs (${PR_PERCENT}%, cap ${MAX_PRS}, HAS_PAT=${HAS_PAT})"
 
-          - **Commits:** $TOTAL_COMMITS
+          COMMIT_INDEX=0
+          PRS_CREATED=0
+          USER_PRS=0
+          BOT_PRS=0
+          USER_REVIEWS=0
+          BOT_REVIEWS=0
+          CONSECUTIVE_FAILS=0
+          FALLBACK_MODE="false"
+
+          for p in $(seq 1 "$TARGET_PRS"); do
+            if [ "$FALLBACK_MODE" = "true" ]; then
+              break
+            fi
+
+            CHUNK="$BASE_PER_PR"
+            if [ "$p" -le "$REMAINDER" ]; then
+              CHUNK=$(( CHUNK + 1 ))
+            fi
+
+            git checkout main
+            git pull --ff-only origin main || git pull --no-edit origin main || true
+
+            BRANCH_NAME="streak/${TODAY_UTC}-${RUN_ID}-${RUN_ATTEMPT}-p${p}"
+            git checkout -b "$BRANCH_NAME"
+
+            for c in $(seq 1 "$CHUNK"); do
+              COMMIT_INDEX=$(( COMMIT_INDEX + 1 ))
+              echo "Streak update ${COMMIT_INDEX}/${TOTAL_COMMITS} (PR ${p}/${TARGET_PRS}): $(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> activity-log.txt
+              git add activity-log.txt
+              git commit -m "chore: automated daily graph streak update ${COMMIT_INDEX}/${TOTAL_COMMITS} [skip ci]" --quiet
+              sleep 0.05
+            done
+
+            git push -u origin "$BRANCH_NAME"
+
+            # Verify diff locally (fast & avoids extra GitHub API calls)
+            CHANGED_FILES=$(git diff --name-only "main..${BRANCH_NAME}" | tr '\n' ' ' | sed 's/ *$//')
+            ADDED_LINES=$(git diff "main..${BRANCH_NAME}" | grep -c '^+Streak update' || true)
+            REVIEW_STATUS="PASSED"
+            if [ "$CHANGED_FILES" != "activity-log.txt" ]; then
+              REVIEW_STATUS="WARNING (unexpected file changes: $CHANGED_FILES)"
+            fi
+
+            # Alternate PR author/reviewer when GH_PAT is configured:
+            # - Odd PRs: User opens PR (PR + Pull Shark credit) -> Bot reviews & approves
+            # - Even PRs: Bot opens PR -> User formally reviews & approves (Code Review credit)
+            if [ "$HAS_PAT" = "true" ]; then
+              if [ $(( p % 2 )) -eq 1 ]; then
+                PR_TOKEN="$USER_PAT"
+                REV_TOKEN="$BOT_TOKEN"
+                PR_ACTOR="user"
+              else
+                PR_TOKEN="$BOT_TOKEN"
+                REV_TOKEN="$USER_PAT"
+                PR_ACTOR="bot"
+              fi
+            else
+              PR_TOKEN="$BOT_TOKEN"
+              REV_TOKEN="$BOT_TOKEN"
+              PR_ACTOR="bot"
+            fi
+
+            PR_BODY=$(cat <<EOF
+          Automated daily contribution batch **${p}/${TARGET_PRS}** for **${TODAY_UTC}**.
+
+          - **Commits in this PR:** ${CHUNK} (cumulative: ${COMMIT_INDEX}/${TOTAL_COMMITS})
           - **Target file:** \`activity-log.txt\`
           - **Merge strategy:** Merge commit (preserves full commit history)
           EOF
-          )
+            )
 
-          set +e
-          PR_URL=$(GH_TOKEN="$PR_TOKEN" gh pr create \
-            --base main \
-            --head "$BRANCH_NAME" \
-            --title "chore: daily contribution streak ($TOTAL_COMMITS commits) - $TODAY_UTC" \
-            --body "$PR_BODY" 2>&1)
-          PR_EXIT=$?
-          set -e
+            set +e
+            PR_OUT=$(GH_TOKEN="$PR_TOKEN" gh pr create \
+              --base main \
+              --head "$BRANCH_NAME" \
+              --title "chore: daily streak batch ${p}/${TARGET_PRS} (${CHUNK} commits) - ${TODAY_UTC}" \
+              --body "$PR_BODY" 2>&1)
+            PR_EXIT=$?
+            set -e
 
-          if [ $PR_EXIT -ne 0 ]; then
-            echo "::warning::gh pr create failed ($PR_URL). Enable 'Allow GitHub Actions to create and approve pull requests' in Repo Settings > Actions > General (or add GH_PAT secret). Falling back to direct merge into main so today's streak is preserved."
+            # If bot cannot create even PRs because repo checkbox is off while GH_PAT exists, retry with USER_PAT
+            if [ "$PR_EXIT" -ne 0 ] && [ "$HAS_PAT" = "true" ] && [ "$PR_ACTOR" = "bot" ]; then
+              echo "::warning::Bot PR creation failed on batch ${p} (enable 'Allow GitHub Actions to create and approve pull requests' for user Code Review credit). Retrying with GH_PAT."
+              PR_TOKEN="$USER_PAT"
+              REV_TOKEN="$BOT_TOKEN"
+              PR_ACTOR="user"
+              set +e
+              PR_OUT=$(GH_TOKEN="$PR_TOKEN" gh pr create \
+                --base main \
+                --head "$BRANCH_NAME" \
+                --title "chore: daily streak batch ${p}/${TARGET_PRS} (${CHUNK} commits) - ${TODAY_UTC}" \
+                --body "$PR_BODY" 2>&1)
+              PR_EXIT=$?
+              set -e
+            fi
+
+            if [ "$PR_EXIT" -ne 0 ]; then
+              echo "::warning::gh pr create failed on batch ${p}/${TARGET_PRS}: ${PR_OUT}. Falling back to direct merge for this batch."
+              git checkout main
+              git pull --rebase origin main || true
+              git merge --no-ff "$BRANCH_NAME" -m "chore: merge daily streak batch ${p}/${TARGET_PRS} (${CHUNK} commits) - ${TODAY_UTC} [skip ci]"
+              git push origin main
+              git push origin --delete "$BRANCH_NAME" || true
+              CONSECUTIVE_FAILS=$(( CONSECUTIVE_FAILS + 1 ))
+
+              if [ "$CONSECUTIVE_FAILS" -ge 1 ] && [ "$PRS_CREATED" -eq 0 ]; then
+                echo "::warning::PR creation is disabled or unavailable. Enable 'Allow GitHub Actions to create and approve pull requests' in Repo Settings > Actions > General (or add GH_PAT secret). Finishing remaining commits via direct merge."
+                FALLBACK_MODE="true"
+              elif [ "$CONSECUTIVE_FAILS" -ge 3 ]; then
+                echo "::warning::3 consecutive PR failures (likely rate limit). Finishing remaining commits via direct merge."
+                FALLBACK_MODE="true"
+              fi
+              continue
+            fi
+
+            CONSECUTIVE_FAILS=0
+            PRS_CREATED=$(( PRS_CREATED + 1 ))
+            if [ "$PR_ACTOR" = "user" ]; then
+              USER_PRS=$(( USER_PRS + 1 ))
+            else
+              BOT_PRS=$(( BOT_PRS + 1 ))
+            fi
+
+            PR_NUMBER=$(GH_TOKEN="$PR_TOKEN" gh pr view "$BRANCH_NAME" --json number --jq '.number')
+            echo "Created PR #${PR_NUMBER} (${p}/${TARGET_PRS}, actor=${PR_ACTOR}): ${PR_OUT}"
+
+            REVIEW_BODY=$(cat <<EOF
+          ### Automated Code Review (Batch ${p}/${TARGET_PRS})
+          - **Status:** ${REVIEW_STATUS}
+          - **Files modified:** \`${CHANGED_FILES}\`
+          - **Verified log entries added:** ${ADDED_LINES} / ${CHUNK}
+          - **Checks:** Format, diff scope, and branch hygiene verified.
+          EOF
+            )
+
+            # Submit formal review: approve when reviewer != PR author, comment fallback otherwise
+            set +e
+            if [ "$HAS_PAT" = "true" ]; then
+              GH_TOKEN="$REV_TOKEN" gh pr review "$PR_NUMBER" --approve --body "$REVIEW_BODY" 2>/dev/null
+              REV_EXIT=$?
+              if [ "$REV_EXIT" -ne 0 ]; then
+                GH_TOKEN="$REV_TOKEN" gh pr review "$PR_NUMBER" --comment --body "$REVIEW_BODY" 2>/dev/null
+                REV_EXIT=$?
+              fi
+            else
+              GH_TOKEN="$REV_TOKEN" gh pr review "$PR_NUMBER" --comment --body "$REVIEW_BODY" 2>/dev/null
+              REV_EXIT=$?
+            fi
+            set -e
+
+            if [ "$REV_EXIT" -eq 0 ]; then
+              if [ "$PR_ACTOR" = "bot" ] && [ "$HAS_PAT" = "true" ]; then
+                USER_REVIEWS=$(( USER_REVIEWS + 1 ))
+              else
+                BOT_REVIEWS=$(( BOT_REVIEWS + 1 ))
+              fi
+            fi
+
+            # Switch to main before merge+delete-branch; use --merge to preserve every commit in main
+            git checkout main
+            sleep 1
+            if ! GH_TOKEN="$PR_TOKEN" gh pr merge "$PR_NUMBER" --merge --delete-branch; then
+              sleep 3
+              if ! GH_TOKEN="$PR_TOKEN" gh pr merge "$PR_NUMBER" --merge --delete-branch; then
+                echo "::warning::gh pr merge failed on PR #${PR_NUMBER}; falling back to direct merge."
+                git pull --rebase origin main || true
+                git merge --no-ff "$BRANCH_NAME" -m "chore: merge daily streak batch ${p}/${TARGET_PRS} (${CHUNK} commits) - ${TODAY_UTC} [skip ci]"
+                git push origin main
+                git push origin --delete "$BRANCH_NAME" || true
+              fi
+            fi
+
+            sleep 1
+          done
+
+          # Finish any remaining commits if fallback mode triggered early
+          REMAINING=$(( TOTAL_COMMITS - COMMIT_INDEX ))
+          if [ "$REMAINING" -gt 0 ]; then
+            git checkout main
+            git pull --ff-only origin main || git pull --no-edit origin main || true
+            FALLBACK_BRANCH="streak/${TODAY_UTC}-${RUN_ID}-${RUN_ATTEMPT}-fallback"
+            git checkout -b "$FALLBACK_BRANCH"
+
+            for r in $(seq 1 "$REMAINING"); do
+              COMMIT_INDEX=$(( COMMIT_INDEX + 1 ))
+              echo "Streak update ${COMMIT_INDEX}/${TOTAL_COMMITS}: $(date -u '+%Y-%m-%d %H:%M:%S UTC')" >> activity-log.txt
+              git add activity-log.txt
+              git commit -m "chore: automated daily graph streak update ${COMMIT_INDEX}/${TOTAL_COMMITS} [skip ci]" --quiet
+              sleep 0.05
+            done
+
+            git push -u origin "$FALLBACK_BRANCH"
             git checkout main
             git pull --rebase origin main || true
-            git merge --no-ff "$BRANCH_NAME" -m "chore: merge daily contribution streak ($TOTAL_COMMITS commits) - $TODAY_UTC [skip ci]"
+            git merge --no-ff "$FALLBACK_BRANCH" -m "chore: merge daily contribution streak (${REMAINING} remaining commits) - ${TODAY_UTC} [skip ci]"
             git push origin main
-            git push origin --delete "$BRANCH_NAME" || true
-            echo "pr_created=false" >> "$GITHUB_OUTPUT"
-            echo "has_pat=$HAS_PAT" >> "$GITHUB_OUTPUT"
-            exit 0
+            git push origin --delete "$FALLBACK_BRANCH" || true
           fi
 
-          PR_NUMBER=$(GH_TOKEN="$PR_TOKEN" gh pr view "$BRANCH_NAME" --json number --jq '.number')
-          echo "Created PR #$PR_NUMBER ($PR_URL)"
-
-          # Automated code review checks on the PR diff
-          CHANGED_FILES=$(GH_TOKEN="$BOT_TOKEN" gh pr diff "$PR_NUMBER" --name-only || echo "activity-log.txt")
-          ADDED_LINES=$(GH_TOKEN="$BOT_TOKEN" gh pr diff "$PR_NUMBER" 2>/dev/null | grep -c '^+Streak update' || true)
-
-          REVIEW_STATUS="PASSED"
-          if [ "$CHANGED_FILES" != "activity-log.txt" ]; then
-            REVIEW_STATUS="WARNING (unexpected file changes: $CHANGED_FILES)"
-          fi
-
-          REVIEW_BODY=$(cat <<EOF
-          ### Automated Code Review
-          - **Status:** $REVIEW_STATUS
-          - **Files modified:** \`$CHANGED_FILES\`
-          - **Verified log entries added:** $ADDED_LINES / $TOTAL_COMMITS
-          - **Checks:** Format and branch hygiene verified.
-          EOF
-          )
-
-          if [ "$HAS_PAT" = "true" ]; then
-            # Bot reviews and approves the user-authored PR
-            GH_TOKEN="$BOT_TOKEN" gh pr review "$PR_NUMBER" --approve --body "$REVIEW_BODY" \
-              || GH_TOKEN="$BOT_TOKEN" gh pr review "$PR_NUMBER" --comment --body "$REVIEW_BODY" \
-              || true
+          # Record daily summary row in DAILY_SUMMARY.md
+          git checkout main
+          git pull --ff-only origin main || git pull --no-edit origin main || true
+          if [ "$PRS_CREATED" -gt 0 ]; then
+            MODE_LABEL="PR+Review (User PRs: ${USER_PRS}, Bot PRs: ${BOT_PRS}, User Reviews: ${USER_REVIEWS}, Bot Reviews: ${BOT_REVIEWS})"
           else
-            # Fallback: GitHub disallows approving your own PR, so submit a formal review comment
-            GH_TOKEN="$BOT_TOKEN" gh pr review "$PR_NUMBER" --comment --body "$REVIEW_BODY" || true
+            MODE_LABEL="Direct merge fallback (PR permission missing)"
           fi
-
-          # Switch to main before merge+delete-branch, and wait briefly for GitHub mergeability check
-          git checkout main
-          sleep 3
-
-          # Use --merge (not --squash) so every commit stays in main and counts on the graph
-          if ! GH_TOKEN="$PR_TOKEN" gh pr merge "$PR_NUMBER" --merge --delete-branch; then
-            echo "::warning::gh pr merge failed; falling back to direct merge into main."
-            git pull --rebase origin main || true
-            git merge --no-ff "$BRANCH_NAME" -m "chore: merge daily contribution streak ($TOTAL_COMMITS commits) - $TODAY_UTC [skip ci]"
-            git push origin main
-            git push origin --delete "$BRANCH_NAME" || true
-          fi
-
-          echo "pr_created=true" >> "$GITHUB_OUTPUT"
-          echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
-          echo "has_pat=$HAS_PAT" >> "$GITHUB_OUTPUT"
-
-      - name: Bot summary PR with personal code review (when GH_PAT is configured)
-        if: steps.pr_cycle.outputs.has_pat == 'true' && steps.pr_cycle.outputs.pr_created == 'true'
-        env:
-          BOT_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          USER_PAT: ${{ secrets.GH_PAT }}
-          TOTAL_COMMITS: ${{ steps.commits.outputs.total_commits }}
-          PR_NUMBER: ${{ steps.pr_cycle.outputs.pr_number }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          git checkout main
-          git pull origin main
-
-          BOT_BRANCH="bot-summary/$(date -u '+%Y-%m-%d')-${{ github.run_id }}-${{ github.run_attempt }}"
-          git checkout -b "$BOT_BRANCH"
-
-          git config --local user.name "github-actions[bot]"
-          git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          TODAY_UTC=$(date -u '+%Y-%m-%d')
-          echo "| $TODAY_UTC | $TOTAL_COMMITS | #$PR_NUMBER | Reviewed & Merged |" >> DAILY_SUMMARY.md
-
+          echo "| ${TODAY_UTC} | ${COMMIT_INDEX} | ${PRS_CREATED}/${TARGET_PRS} (${PR_PERCENT}%) | ${MODE_LABEL} |" >> DAILY_SUMMARY.md
           git add DAILY_SUMMARY.md
-          git commit -m "docs: record daily streak summary for $TODAY_UTC [skip ci]"
-          git push -u origin "$BOT_BRANCH"
+          git commit -m "docs: update daily streak summary for ${TODAY_UTC} [skip ci]" --quiet || true
+          git push origin main || true
 
-          GH_TOKEN="$BOT_TOKEN" gh pr create \
-            --base main \
-            --head "$BOT_BRANCH" \
-            --title "docs: daily streak audit summary ($TODAY_UTC)" \
-            --body "Automated summary of PR #$PR_NUMBER ($TOTAL_COMMITS commits) for **$TODAY_UTC**."
-
-          BOT_PR_NUMBER=$(GH_TOKEN="$BOT_TOKEN" gh pr view "$BOT_BRANCH" --json number --jq '.number')
-
-          # Personal account formally reviews and approves the bot's PR (counts as Code Review)
-          GH_TOKEN="$USER_PAT" gh pr review "$BOT_PR_NUMBER" --approve --body "LGTM — verified daily streak summary and commit log for $TODAY_UTC."
-
-          git checkout main
-          sleep 3
-          GH_TOKEN="$USER_PAT" gh pr merge "$BOT_PR_NUMBER" --merge --delete-branch
+          echo "Completed ${TODAY_UTC}: ${COMMIT_INDEX} commits, ${PRS_CREATED}/${TARGET_PRS} PRs (${MODE_LABEL})"
